@@ -161,13 +161,21 @@ impl LAB {
         (self.a * self.a + self.b * self.b).sqrt()
     }
 
-    /// Squared Delta E(1994) using precomputed chromas and inverse weights.
+    /// Chroma in `f64` used by the fallback path for extreme/subnormal `f32` inputs.
     #[inline]
-    pub(crate) fn distance_sq_precomputed(
+    fn chroma_f64(&self) -> f64 {
+        let a = self.a as f64;
+        let b = self.b as f64;
+        (a * a + b * b).sqrt()
+    }
+
+    /// Squared Delta E(1994) in `f32` using exact division to stay consistent with `distance`.
+    #[inline]
+    pub(crate) fn distance_sq_f32(
         &self,
         xc1: f32,
-        inv_xsc: f32,
-        inv_xsh_sq: f32,
+        xsc: f32,
+        xsh_sq: f32,
         color: &LAB,
         xc2: f32,
     ) -> f32 {
@@ -176,45 +184,115 @@ impl LAB {
         let xdb = self.b - color.b;
         let xdc = xc2 - xc1;
         let xdh_sq = (xda * xda + xdb * xdb) - xdc * xdc;
-        let dc_scaled = xdc * inv_xsc;
+        let dc_scaled = xdc / xsc;
         let dh_sq_scaled = if xdh_sq > 0.0 {
-            xdh_sq * inv_xsh_sq
+            xdh_sq / xsh_sq
         } else {
             0.0
         };
         xdl * xdl + dc_scaled * dc_scaled + dh_sq_scaled
     }
 
-    /// Finds the index and squared Delta E(1994) to the nearest color using
-    /// precomputed chromas for both `self` and `colors`.
+    /// Squared Delta E(1994) in `f64` so finite `f32` inputs never overflow or underflow.
     #[inline]
-    pub(crate) fn nearest_sq_with_chromas(
+    pub(crate) fn distance_sq_f64(
         &self,
-        xc1: f32,
-        colors: &[LAB],
-        chromas: &[f32],
-    ) -> (usize, f32) {
-        assert!(!colors.is_empty() && colors.len() == chromas.len());
+        xc1: f64,
+        xsc: f64,
+        xsh_sq: f64,
+        color: &LAB,
+        xc2: f64,
+    ) -> f64 {
+        let xdl = color.l as f64 - self.l as f64;
+        let xda = self.a as f64 - color.a as f64;
+        let xdb = self.b as f64 - color.b as f64;
+        let xdc = xc2 - xc1;
+        let xdh_sq = (xda * xda + xdb * xdb) - xdc * xdc;
+        let dc_scaled = xdc / xsc;
+        let dh_sq_scaled = if xdh_sq > 0.0 {
+            xdh_sq / xsh_sq
+        } else {
+            0.0
+        };
+        xdl * xdl + dc_scaled * dc_scaled + dh_sq_scaled
+    }
+
+    /// Exact `f64` nearest-color search used when `f32` intermediates hit overflow,
+    /// underflow, subnormals, or NaN.
+    #[cold]
+    #[inline(never)]
+    fn nearest_f64(&self, colors: &[LAB]) -> (usize, f64) {
+        let xc1 = self.chroma_f64();
         let xsc = 1.0 + 0.045 * xc1;
         let xsh = 1.0 + 0.015 * xc1;
-        let inv_xsc = 1.0 / xsc;
-        let inv_xsh_sq = 1.0 / (xsh * xsh);
+        let xsh_sq = xsh * xsh;
 
         let mut best_idx = 0usize;
         let mut best_d2 =
-            self.distance_sq_precomputed(xc1, inv_xsc, inv_xsh_sq, &colors[0], chromas[0]);
-        if best_d2.is_nan() {
-            panic!("NaN encountered");
-        }
-        for idx in 1..colors.len() {
-            let d2 =
-                self.distance_sq_precomputed(xc1, inv_xsc, inv_xsh_sq, &colors[idx], chromas[idx]);
+            self.distance_sq_f64(xc1, xsc, xsh_sq, &colors[0], colors[0].chroma_f64());
+        for (idx, c) in colors.iter().enumerate().skip(1) {
+            let d2 = self.distance_sq_f64(xc1, xsc, xsh_sq, c, c.chroma_f64());
             if d2.partial_cmp(&best_d2).expect("NaN encountered") == std::cmp::Ordering::Less {
                 best_d2 = d2;
                 best_idx = idx;
             }
         }
         (best_idx, best_d2)
+    }
+
+    /// Returns squared Delta E(1994) as `f64`, using the `f32` fast path for normal
+    /// values and falling back to `f64` on overflow/underflow/subnormal/NaN.
+    #[inline]
+    pub(crate) fn distance_sq_checked(
+        &self,
+        xc1: f32,
+        xsc: f32,
+        xsh_sq: f32,
+        color: &LAB,
+        xc2: f32,
+    ) -> f64 {
+        let d2 = self.distance_sq_f32(xc1, xsc, xsh_sq, color, xc2);
+        if d2.is_normal() || (d2 == 0.0 && *self == *color) {
+            d2 as f64
+        } else {
+            let xc1_64 = self.chroma_f64();
+            let xsc_64 = 1.0 + 0.045 * xc1_64;
+            let xsh_64 = 1.0 + 0.015 * xc1_64;
+            self.distance_sq_f64(xc1_64, xsc_64, xsh_64 * xsh_64, color, color.chroma_f64())
+        }
+    }
+
+    /// Finds the index and squared Delta E(1994) to the nearest color using
+    /// precomputed `f32` chromas for both `self` and `colors`.
+    #[inline]
+    pub(crate) fn nearest_sq_with_chromas(
+        &self,
+        xc1: f32,
+        colors: &[LAB],
+        chromas: &[f32],
+    ) -> (usize, f64) {
+        assert!(!colors.is_empty() && colors.len() == chromas.len());
+        let xsc = 1.0 + 0.045 * xc1;
+        let xsh = 1.0 + 0.015 * xc1;
+        let xsh_sq = xsh * xsh;
+
+        let mut best_idx = 0usize;
+        let mut best_d2 = self.distance_sq_f32(xc1, xsc, xsh_sq, &colors[0], chromas[0]);
+        if !best_d2.is_normal() && !(best_d2 == 0.0 && *self == colors[0]) {
+            return self.nearest_f64(colors);
+        }
+        for idx in 1..colors.len() {
+            let c = &colors[idx];
+            let d2 = self.distance_sq_f32(xc1, xsc, xsh_sq, c, chromas[idx]);
+            if !d2.is_normal() && !(d2 == 0.0 && *self == *c) {
+                return self.nearest_f64(colors);
+            }
+            if d2 < best_d2 {
+                best_d2 = d2;
+                best_idx = idx;
+            }
+        }
+        (best_idx, best_d2 as f64)
     }
 
     /**
@@ -225,18 +303,21 @@ impl LAB {
         let xc1 = self.chroma();
         let xsc = 1.0 + 0.045 * xc1;
         let xsh = 1.0 + 0.015 * xc1;
-        let inv_xsc = 1.0 / xsc;
-        let inv_xsh_sq = 1.0 / (xsh * xsh);
+        let xsh_sq = xsh * xsh;
 
         let mut best_idx = 0usize;
-        let mut best_d2 =
-            self.distance_sq_precomputed(xc1, inv_xsc, inv_xsh_sq, &colors[0], colors[0].chroma());
-        if best_d2.is_nan() {
-            panic!("NaN encountered");
+        let mut best_d2 = self.distance_sq_f32(xc1, xsc, xsh_sq, &colors[0], colors[0].chroma());
+        if !best_d2.is_normal() && !(best_d2 == 0.0 && *self == colors[0]) {
+            let (idx, d2) = self.nearest_f64(colors);
+            return (idx, d2.sqrt() as f32);
         }
         for (idx, c) in colors.iter().enumerate().skip(1) {
-            let d2 = self.distance_sq_precomputed(xc1, inv_xsc, inv_xsh_sq, c, c.chroma());
-            if d2.partial_cmp(&best_d2).expect("NaN encountered") == std::cmp::Ordering::Less {
+            let d2 = self.distance_sq_f32(xc1, xsc, xsh_sq, c, c.chroma());
+            if !d2.is_normal() && !(d2 == 0.0 && *self == *c) {
+                let (idx, d2) = self.nearest_f64(colors);
+                return (idx, d2.sqrt() as f32);
+            }
+            if d2 < best_d2 {
                 best_d2 = d2;
                 best_idx = idx;
             }
@@ -249,23 +330,18 @@ impl LAB {
      */
     pub fn distance(&self, color: &LAB) -> f32 {
         let xc1 = self.chroma();
-        let xc2 = color.chroma();
-        let xdl = color.l - self.l;
-        let xda = self.a - color.a;
-        let xdb = self.b - color.b;
-        let xdc = xc2 - xc1;
-        let xdh_sq = (xda * xda + xdb * xdb) - xdc * xdc;
-
         let xsc = 1.0 + 0.045 * xc1;
         let xsh = 1.0 + 0.015 * xc1;
-        let dc_scaled = xdc / xsc;
-        let dh_sq_scaled = if xdh_sq > 0.0 {
-            xdh_sq / (xsh * xsh)
+        let d2 = self.distance_sq_f32(xc1, xsc, xsh * xsh, color, color.chroma());
+        if d2.is_normal() || (d2 == 0.0 && *self == *color) {
+            d2.sqrt()
         } else {
-            0.0
-        };
-
-        (xdl * xdl + dc_scaled * dc_scaled + dh_sq_scaled).sqrt()
+            let xc1_64 = self.chroma_f64();
+            let xsc_64 = 1.0 + 0.045 * xc1_64;
+            let xsh_64 = 1.0 + 0.015 * xc1_64;
+            self.distance_sq_f64(xc1_64, xsc_64, xsh_64 * xsh_64, color, color.chroma_f64())
+                .sqrt() as f32
+        }
     }
 
     pub fn to_xyz(&self) -> (f32, f32, f32) {

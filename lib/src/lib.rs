@@ -163,19 +163,18 @@ pub fn pigments_pixels(pixels: &Pixels, k: u8, weight: WeightFn, max_iter: Optio
     means.push(pixels[first_idx].clone());
 
     // Maintain squared distance to the nearest chosen center incrementally in O(N * k)
-    let mut distances: Vec<f32> = vec![f32::INFINITY; pixels.len()];
+    let mut distances: Vec<f64> = vec![f64::INFINITY; pixels.len()];
 
     // Pick the remaining (k-1) means
-    for _ in 0..(k - 1) {
+    for step in 0..(k - 1) {
         let last_mean = means.last().unwrap();
         let last_chroma = last_mean.chroma();
 
         for (idx, (color, &xc1)) in pixels.iter().zip(pixel_chromas.iter()).enumerate() {
-            let inv_xsc = 1.0 / (1.0 + 0.045 * xc1);
+            let xsc = 1.0 + 0.045 * xc1;
             let xsh = 1.0 + 0.015 * xc1;
-            let inv_xsh_sq = 1.0 / (xsh * xsh);
-            let d2 = color.distance_sq_precomputed(xc1, inv_xsc, inv_xsh_sq, last_mean, last_chroma);
-            if d2 < distances[idx] {
+            let d2 = color.distance_sq_checked(xc1, xsc, xsh * xsh, last_mean, last_chroma);
+            if step == 0 || d2 < distances[idx] {
                 distances[idx] = d2;
             }
         }
@@ -374,7 +373,8 @@ mod tests {
             let (idx, d) = c.nearest(&palette);
             let (idx2, d2) = c.nearest_sq_with_chromas(c.chroma(), &palette, &palette_chromas);
             assert_eq!(idx, idx2);
-            assert!((d - d2.sqrt()).abs() < 1e-5);
+            assert_eq!(d.to_bits(), (d2 as f32).sqrt().to_bits());
+            assert_eq!(d.to_bits(), c.distance(&palette[idx]).to_bits());
             let brute = palette
                 .iter()
                 .map(|m| c.distance(m))
@@ -382,7 +382,7 @@ mod tests {
                 .min_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap())
                 .unwrap();
             assert_eq!(idx, brute.0);
-            assert!((d - brute.1).abs() < 1e-5);
+            assert_eq!(d.to_bits(), brute.1.to_bits());
         }
 
         // Tie-breaking must pick the first minimum index
@@ -394,10 +394,53 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "NaN encountered")]
-    fn lab_nearest_panics_on_nan() {
+    fn lab_nearest_never_picks_farther_finite_color() {
+        // Close finite pair where f32 reciprocal multiplication inverted ordering
+        let q = LAB { l: 30.730927, a: -15.304497, b: -8.473465 };
+        let farther = LAB { l: 28.807014, a: 30.844604, b: -63.97438 };
+        let closer = LAB { l: 79.43493, a: -15.304497, b: -8.473465 };
+        assert!(cie94_f64_ref(&q, &closer) < cie94_f64_ref(&q, &farther));
+        assert!(q.distance(&closer) < q.distance(&farther));
+        assert_eq!(q.nearest(&vec![farther.clone(), closer.clone()]).0, 1);
+        assert_eq!(q.nearest(&vec![closer.clone(), farther.clone()]).0, 0);
+
+        // Large finite colors whose f32 squares would overflow to +inf
+        let q_big = LAB { l: 6.971142e18, a: 8.99687e18, b: -4.9540536e18 };
+        let c_close = LAB { l: 5.579131e18, a: -9.444549e18, b: -3.963903e18 };
+        let c_far = LAB { l: -9.125408e18, a: 8.9935587e18, b: 4.6659326e18 };
+        assert!(cie94_f64_ref(&q_big, &c_close) < cie94_f64_ref(&q_big, &c_far));
+        assert_eq!(q_big.nearest(&vec![c_far.clone(), c_close.clone()]).0, 1);
+        assert_eq!(q_big.nearest(&vec![c_close.clone(), c_far.clone()]).0, 0);
+
+        // Tiny finite colors whose f32 squares would underflow to 0.0
+        let q_tiny = LAB { l: 0.0, a: 0.0, b: 0.0 };
+        let t_far = LAB { l: 2.0e-23, a: 0.0, b: 0.0 };
+        let t_close = LAB { l: 1.0e-23, a: 0.0, b: 0.0 };
+        assert_eq!(q_tiny.nearest(&vec![t_far, t_close]).0, 1);
+    }
+
+    #[test]
+    fn lab_nearest_single_color_with_nan_returns_without_panic() {
         let query = LAB { l: f32::NAN, a: 0.0, b: 0.0 };
         let palette = vec![LAB { l: 50.0, a: 0.0, b: 0.0 }];
+        let (idx, d) = query.nearest(&palette);
+        assert_eq!(idx, 0);
+        assert!(d.is_nan());
+
+        let chromas = vec![palette[0].chroma()];
+        let (idx2, d2) = query.nearest_sq_with_chromas(query.chroma(), &palette, &chromas);
+        assert_eq!(idx2, 0);
+        assert!(d2.is_nan());
+    }
+
+    #[test]
+    #[should_panic(expected = "NaN encountered")]
+    fn lab_nearest_multi_color_panics_on_nan() {
+        let query = LAB { l: f32::NAN, a: 0.0, b: 0.0 };
+        let palette = vec![
+            LAB { l: 50.0, a: 0.0, b: 0.0 },
+            LAB { l: 60.0, a: 0.0, b: 0.0 },
+        ];
         let _ = query.nearest(&palette);
     }
 
