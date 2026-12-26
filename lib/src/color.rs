@@ -156,46 +156,116 @@ impl LAB {
     /**
      * Calculates the chroma of the color 
      */
+    #[inline]
     pub fn chroma(&self) -> f32 {
-        (self.a.powi(2) + self.b.powi(2)).sqrt()
+        (self.a * self.a + self.b * self.b).sqrt()
+    }
+
+    /// Squared Delta E(1994) using precomputed chromas and inverse weights.
+    #[inline]
+    pub(crate) fn distance_sq_precomputed(
+        &self,
+        xc1: f32,
+        inv_xsc: f32,
+        inv_xsh_sq: f32,
+        color: &LAB,
+        xc2: f32,
+    ) -> f32 {
+        let xdl = color.l - self.l;
+        let xda = self.a - color.a;
+        let xdb = self.b - color.b;
+        let xdc = xc2 - xc1;
+        let xdh_sq = (xda * xda + xdb * xdb) - xdc * xdc;
+        let dc_scaled = xdc * inv_xsc;
+        let dh_sq_scaled = if xdh_sq > 0.0 {
+            xdh_sq * inv_xsh_sq
+        } else {
+            0.0
+        };
+        xdl * xdl + dc_scaled * dc_scaled + dh_sq_scaled
+    }
+
+    /// Finds the index and squared Delta E(1994) to the nearest color using
+    /// precomputed chromas for both `self` and `colors`.
+    #[inline]
+    pub(crate) fn nearest_sq_with_chromas(
+        &self,
+        xc1: f32,
+        colors: &[LAB],
+        chromas: &[f32],
+    ) -> (usize, f32) {
+        assert!(!colors.is_empty() && colors.len() == chromas.len());
+        let xsc = 1.0 + 0.045 * xc1;
+        let xsh = 1.0 + 0.015 * xc1;
+        let inv_xsc = 1.0 / xsc;
+        let inv_xsh_sq = 1.0 / (xsh * xsh);
+
+        let mut best_idx = 0usize;
+        let mut best_d2 =
+            self.distance_sq_precomputed(xc1, inv_xsc, inv_xsh_sq, &colors[0], chromas[0]);
+        if best_d2.is_nan() {
+            panic!("NaN encountered");
+        }
+        for idx in 1..colors.len() {
+            let d2 =
+                self.distance_sq_precomputed(xc1, inv_xsc, inv_xsh_sq, &colors[idx], chromas[idx]);
+            if d2.partial_cmp(&best_d2).expect("NaN encountered") == std::cmp::Ordering::Less {
+                best_d2 = d2;
+                best_idx = idx;
+            }
+        }
+        (best_idx, best_d2)
     }
 
     /**
      * Finds the index and distance from nearest color from a group of colors
      */
     pub fn nearest(&self, colors: &Vec<LAB>) -> (usize, f32) {
-        return colors
-            .iter()
-            .map(|c| self.distance(c))
-            .enumerate()
-            .min_by(|(_, a), (_, b)| a.partial_cmp(&b).expect("NaN encountered"))
-            .unwrap();
+        assert!(!colors.is_empty());
+        let xc1 = self.chroma();
+        let xsc = 1.0 + 0.045 * xc1;
+        let xsh = 1.0 + 0.015 * xc1;
+        let inv_xsc = 1.0 / xsc;
+        let inv_xsh_sq = 1.0 / (xsh * xsh);
+
+        let mut best_idx = 0usize;
+        let mut best_d2 =
+            self.distance_sq_precomputed(xc1, inv_xsc, inv_xsh_sq, &colors[0], colors[0].chroma());
+        if best_d2.is_nan() {
+            panic!("NaN encountered");
+        }
+        for (idx, c) in colors.iter().enumerate().skip(1) {
+            let d2 = self.distance_sq_precomputed(xc1, inv_xsc, inv_xsh_sq, c, c.chroma());
+            if d2.partial_cmp(&best_d2).expect("NaN encountered") == std::cmp::Ordering::Less {
+                best_d2 = d2;
+                best_idx = idx;
+            }
+        }
+        (best_idx, best_d2.sqrt())
     }
 
     /**
      * Calculates Delta E(1994) between two colors
      */
     pub fn distance(&self, color: &LAB) -> f32 {
-
-        let xc1 = (self.a.powi(2) + self.b.powi(2)).sqrt();
-        let xc2 = (color.a.powi(2) + color.b.powi(2)).sqrt();
+        let xc1 = self.chroma();
+        let xc2 = color.chroma();
         let xdl = color.l - self.l;
-        let mut xdc = xc2 - xc1;
-        let xde = ( (self.l - color.l).powi(2) + (self.a - color.a).powi(2) + (self.b - color.b).powi(2) ).sqrt();
-
-        let mut xdh = xde.powi(2) - xdl.powi(2) - xdc.powi(2);
-        if xdh > 0.0 {
-            xdh = xdh.sqrt();
-        } else {
-            xdh = 0.0;
-        }
+        let xda = self.a - color.a;
+        let xdb = self.b - color.b;
+        let xdc = xc2 - xc1;
+        let xdh_sq = (xda * xda + xdb * xdb) - xdc * xdc;
 
         let xsc = 1.0 + 0.045 * xc1;
         let xsh = 1.0 + 0.015 * xc1;
-        xdc /= xsc;
-        xdh /= xsh;
+        let dc_scaled = xdc / xsc;
+        let dh_sq_scaled = if xdh_sq > 0.0 {
+            xdh_sq / (xsh * xsh)
+        } else {
+            0.0
+        };
 
-        return ( xdl.powi(2) + xdc.powi(2) + xdh.powi(2) ).sqrt();
+        (xdl * xdl + dc_scaled * dc_scaled + dh_sq_scaled).sqrt()
     }
 
     pub fn to_xyz(&self) -> (f32, f32, f32) {

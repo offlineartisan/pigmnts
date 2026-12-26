@@ -22,68 +22,114 @@ use {
 
 pub type Pixels = Vec<LAB>;
 
-/// Recalculates the means using a weight function
+/// Recalculates the means using a weight function with 4-way unrolled accumulators
 fn recal_means(colors: &Vec<LAB>, weight: WeightFn) -> LAB {
-    let mut new_color = LAB {
-        l: 0.0,
-        a: 0.0,
-        b: 0.0
-    };
-    let mut w_sum = 0.0;
+    let mut w0 = 0.0f32;
+    let mut w1 = 0.0f32;
+    let mut w2 = 0.0f32;
+    let mut w3 = 0.0f32;
+    let mut l0 = 0.0f32;
+    let mut l1 = 0.0f32;
+    let mut l2 = 0.0f32;
+    let mut l3 = 0.0f32;
+    let mut a0 = 0.0f32;
+    let mut a1 = 0.0f32;
+    let mut a2 = 0.0f32;
+    let mut a3 = 0.0f32;
+    let mut b0 = 0.0f32;
+    let mut b1 = 0.0f32;
+    let mut b2 = 0.0f32;
+    let mut b3 = 0.0f32;
 
-    for col in colors.iter() {
-        let w = weight(col);
-        w_sum += w;
-        new_color.l += w * col.l;
-        new_color.a += w * col.a;
-        new_color.b += w * col.b;
+    let mut chunks = colors.chunks_exact(4);
+    for chunk in &mut chunks {
+        let cw0 = weight(&chunk[0]);
+        let cw1 = weight(&chunk[1]);
+        let cw2 = weight(&chunk[2]);
+        let cw3 = weight(&chunk[3]);
+        w0 += cw0;
+        w1 += cw1;
+        w2 += cw2;
+        w3 += cw3;
+        l0 += cw0 * chunk[0].l;
+        l1 += cw1 * chunk[1].l;
+        l2 += cw2 * chunk[2].l;
+        l3 += cw3 * chunk[3].l;
+        a0 += cw0 * chunk[0].a;
+        a1 += cw1 * chunk[1].a;
+        a2 += cw2 * chunk[2].a;
+        a3 += cw3 * chunk[3].a;
+        b0 += cw0 * chunk[0].b;
+        b1 += cw1 * chunk[1].b;
+        b2 += cw2 * chunk[2].b;
+        b3 += cw3 * chunk[3].b;
     }
 
-    new_color.l /= w_sum;
-    new_color.a /= w_sum;
-    new_color.b /= w_sum;
+    let mut w_sum = (w0 + w1) + (w2 + w3);
+    let mut l_sum = (l0 + l1) + (l2 + l3);
+    let mut a_sum = (a0 + a1) + (a2 + a3);
+    let mut b_sum = (b0 + b1) + (b2 + b3);
 
-    return new_color;
+    for col in chunks.remainder() {
+        let w = weight(col);
+        w_sum += w;
+        l_sum += w * col.l;
+        a_sum += w * col.a;
+        b_sum += w * col.b;
+    }
+
+    LAB {
+        l: l_sum / w_sum,
+        a: a_sum / w_sum,
+        b: b_sum / w_sum,
+    }
 }
 
 #[cfg(target_arch = "wasm32")]
-fn find_clusters(pixels: &Pixels, means: &Pixels, k: usize) -> Vec<Pixels> {
-    let mut clusters: Vec<Pixels> = vec![Vec::new(); k];
+fn find_clusters(pixels: &Pixels, pixel_chromas: &[f32], means: &Pixels, k: usize) -> Vec<Pixels> {
+    let mean_chromas: Vec<f32> = means.iter().map(LAB::chroma).collect();
+    let cap = pixels.len() / k.max(1);
+    let mut clusters: Vec<Pixels> = (0..k).map(|_| Vec::with_capacity(cap)).collect();
 
-    for color in pixels.iter() {
-        clusters[color.nearest(means).0].push(color.clone());
+    for (color, &xc1) in pixels.iter().zip(pixel_chromas.iter()) {
+        clusters[color.nearest_sq_with_chromas(xc1, means, &mean_chromas).0].push(color.clone());
     }
 
-    return clusters;
+    clusters
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn find_clusters(pixels: &Pixels, means: &Pixels, k: usize) -> Vec<Pixels> {
+fn find_clusters(pixels: &Pixels, pixel_chromas: &[f32], means: &Pixels, k: usize) -> Vec<Pixels> {
     const NUM_THREADS: usize = 5;
 
     let num_pixels = pixels.len();
     let sample_size = num_pixels / NUM_THREADS;
-    let mut clusters: Vec<Pixels> = vec![Vec::new(); k as usize];
-    
+    let mean_chromas: Vec<f32> = means.iter().map(LAB::chroma).collect();
+    let mean_chromas_ref = mean_chromas.as_slice();
+    let mut clusters: Vec<Pixels> = vec![Vec::new(); k];
+
     thread::scope(|s| {
-        let mut threads = vec![];
-        
+        let mut threads = Vec::with_capacity(NUM_THREADS);
+
         // Data parallelism where each thread operates on a sample of data
         for i in 0..NUM_THREADS {
             let start = i * sample_size;
             let end = cmp::min(start + sample_size, num_pixels);
+            let chunk_cap = (end - start) / k.max(1);
 
             // Each thread is responsible in finding the nearest cluster mean for each point in the sample (map phase)
-            threads.push(
-                s.spawn(move |_| {
-                    let mut clusters: Vec<Vec<LAB>> = vec![Vec::new(); k];
-                    for pixel_idx in start..end {
-                        let color = &pixels[pixel_idx];
-                        clusters[color.nearest(&means).0].push(color.clone());
-                    }
-                    return clusters;
-                })
-            );
+            threads.push(s.spawn(move |_| {
+                let mut local: Vec<Vec<LAB>> =
+                    (0..k).map(|_| Vec::with_capacity(chunk_cap)).collect();
+                for pixel_idx in start..end {
+                    let color = &pixels[pixel_idx];
+                    let idx = color
+                        .nearest_sq_with_chromas(pixel_chromas[pixel_idx], means, mean_chromas_ref)
+                        .0;
+                    local[idx].push(color.clone());
+                }
+                local
+            }));
         }
 
         // Results from each thread is combined (or reduced)
@@ -93,10 +139,10 @@ fn find_clusters(pixels: &Pixels, means: &Pixels, k: usize) -> Vec<Pixels> {
                 clusters[i].append(cluster);
             }
         }
+    })
+    .unwrap();
 
-    }).unwrap();
-
-    return clusters;
+    clusters
 }
 
 /// Parallelized K-means++ clustering to create the palette from pixels
@@ -108,17 +154,31 @@ pub fn pigments_pixels(pixels: &Pixels, k: u8, weight: WeightFn, max_iter: Optio
     let mut rng = rand::thread_rng();
     let k = k as usize;
 
+    // Precompute pixel chromas once across K-means++ initialization and all clustering iterations
+    let pixel_chromas: Vec<f32> = pixels.iter().map(LAB::chroma).collect();
+
     // Randomly pick the starting cluster center
-    let i: usize = rng.gen_range(0, pixels.len());
-    let mut means: Pixels = vec![pixels[i].clone()];
+    let first_idx: usize = rng.gen_range(0, pixels.len());
+    let mut means: Pixels = Vec::with_capacity(k);
+    means.push(pixels[first_idx].clone());
+
+    // Maintain squared distance to the nearest chosen center incrementally in O(N * k)
+    let mut distances: Vec<f32> = vec![f32::INFINITY; pixels.len()];
 
     // Pick the remaining (k-1) means
     for _ in 0..(k - 1) {
-        // Calculate the (nearest_distance)^2 for every color in the image
-        let distances: Vec<f32> = pixels
-            .iter()
-            .map(|color| (color.nearest(&means).1).powi(2))
-            .collect();
+        let last_mean = means.last().unwrap();
+        let last_chroma = last_mean.chroma();
+
+        for (idx, (color, &xc1)) in pixels.iter().zip(pixel_chromas.iter()).enumerate() {
+            let inv_xsc = 1.0 / (1.0 + 0.045 * xc1);
+            let xsh = 1.0 + 0.015 * xc1;
+            let inv_xsh_sq = 1.0 / (xsh * xsh);
+            let d2 = color.distance_sq_precomputed(xc1, inv_xsc, inv_xsh_sq, last_mean, last_chroma);
+            if d2 < distances[idx] {
+                distances[idx] = d2;
+            }
+        }
 
         // Create a weighted distribution based on distance^2
         // If error occurs, return the means already found
@@ -126,11 +186,12 @@ pub fn pigments_pixels(pixels: &Pixels, k: u8, weight: WeightFn, max_iter: Optio
             Ok(t) => t,
             Err(_) => {
                 // Calculate the dominance of each color
+                let mean_chromas: Vec<f32> = means.iter().map(LAB::chroma).collect();
                 let mut palette: Vec<(LAB, f32)> = means.iter().map(|c| (c.clone(), 0.0)).collect();
 
                 let len = pixels.len() as f32;
-                for color in pixels.iter() {
-                    let near = color.nearest(&means).0;
+                for (color, &xc1) in pixels.iter().zip(pixel_chromas.iter()) {
+                    let near = color.nearest_sq_with_chromas(xc1, &means, &mean_chromas).0;
                     palette[near].1 += 1.0 / len;
                 }
 
@@ -147,7 +208,7 @@ pub fn pigments_pixels(pixels: &Pixels, k: u8, weight: WeightFn, max_iter: Optio
 
     loop {
         // Assignment step: Clusters are formed in current iteration
-        clusters = find_clusters(pixels, &means, k);
+        clusters = find_clusters(pixels, &pixel_chromas, &means, k);
 
         // Updation step: New cluster means are calculated
         let mut changed: bool = false;
@@ -241,4 +302,121 @@ pub fn pigments(canvas: HtmlCanvasElement, k: u8, mood: Mood, batch_size: Option
 
     // Convert to a JS value
     return JsValue::from_serde(&palettes).unwrap();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::weights::{resolve_mood, Mood};
+
+    fn cie94_f64_ref(c1: &LAB, c2: &LAB) -> f64 {
+        let l1 = c1.l as f64;
+        let a1 = c1.a as f64;
+        let b1 = c1.b as f64;
+        let l2 = c2.l as f64;
+        let a2 = c2.a as f64;
+        let b2 = c2.b as f64;
+        let xc1 = (a1 * a1 + b1 * b1).sqrt();
+        let xc2 = (a2 * a2 + b2 * b2).sqrt();
+        let xdl = l2 - l1;
+        let xdc = xc2 - xc1;
+        let da = a1 - a2;
+        let db = b1 - b2;
+        let xdh_sq = (da * da + db * db) - xdc * xdc;
+        let xsc = 1.0 + 0.045 * xc1;
+        let xsh = 1.0 + 0.015 * xc1;
+        let dc = xdc / xsc;
+        let dh_sq = if xdh_sq > 0.0 { xdh_sq / (xsh * xsh) } else { 0.0 };
+        (xdl * xdl + dc * dc + dh_sq).sqrt()
+    }
+
+    fn sample_colors(n: usize) -> Vec<LAB> {
+        let mut out = Vec::with_capacity(n);
+        let mut s = 0x9e37_79b9_7f4a_7c15u64;
+        for _ in 0..n {
+            s ^= s >> 12;
+            s ^= s << 25;
+            s ^= s >> 27;
+            let v = s.wrapping_mul(0x2545_F491_4F6C_DD1D);
+            out.push(LAB::from_rgb(
+                (v & 0xff) as u8,
+                ((v >> 8) & 0xff) as u8,
+                ((v >> 16) & 0xff) as u8,
+            ));
+        }
+        out
+    }
+
+    #[test]
+    fn lab_distance_matches_f64_cie94() {
+        let colors = sample_colors(128);
+        let mut max_abs_err = 0.0f64;
+        for c1 in &colors {
+            assert_eq!(c1.distance(c1), 0.0);
+            for c2 in &colors {
+                let got = c1.distance(c2) as f64;
+                let expected = cie94_f64_ref(c1, c2);
+                let err = (got - expected).abs();
+                if err > max_abs_err {
+                    max_abs_err = err;
+                }
+            }
+        }
+        assert!(max_abs_err < 2e-5, "max abs err vs f64 CIE94: {}", max_abs_err);
+    }
+
+    #[test]
+    fn lab_nearest_matches_distance_and_breaks_ties_first() {
+        let colors = sample_colors(64);
+        let palette = sample_colors(12);
+        let palette_chromas: Vec<f32> = palette.iter().map(LAB::chroma).collect();
+        for c in &colors {
+            let (idx, d) = c.nearest(&palette);
+            let (idx2, d2) = c.nearest_sq_with_chromas(c.chroma(), &palette, &palette_chromas);
+            assert_eq!(idx, idx2);
+            assert!((d - d2.sqrt()).abs() < 1e-5);
+            let brute = palette
+                .iter()
+                .map(|m| c.distance(m))
+                .enumerate()
+                .min_by(|(_, a), (_, b)| a.partial_cmp(b).unwrap())
+                .unwrap();
+            assert_eq!(idx, brute.0);
+            assert!((d - brute.1).abs() < 1e-5);
+        }
+
+        // Tie-breaking must pick the first minimum index
+        let dup = vec![
+            LAB { l: 50.0, a: 10.0, b: -10.0 },
+            LAB { l: 50.0, a: 10.0, b: -10.0 },
+        ];
+        assert_eq!(dup[0].nearest(&dup).0, 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "NaN encountered")]
+    fn lab_nearest_panics_on_nan() {
+        let query = LAB { l: f32::NAN, a: 0.0, b: 0.0 };
+        let palette = vec![LAB { l: 50.0, a: 0.0, b: 0.0 }];
+        let _ = query.nearest(&palette);
+    }
+
+    #[test]
+    fn pigments_pixels_end_to_end_and_uniform_fallback() {
+        let w = resolve_mood(&Mood::Dominant);
+        let pixels = sample_colors(500);
+        let pal = pigments_pixels(&pixels, 5, w, Some(15));
+        assert_eq!(pal.len(), 5);
+        let dom_sum: f32 = pal.iter().map(|(_, d)| *d).sum();
+        assert!((dom_sum - 1.0).abs() < 1e-3, "dom_sum={}", dom_sum);
+        for (c, _) in &pal {
+            assert!(c.l.is_finite() && c.a.is_finite() && c.b.is_finite());
+        }
+
+        // Uniform color triggers WeightedIndex fallback
+        let same = vec![LAB::from_rgb(120, 80, 200); 50];
+        let pal_same = pigments_pixels(&same, 4, w, Some(10));
+        assert_eq!(pal_same.len(), 1);
+        assert!((pal_same[0].1 - 1.0).abs() < 1e-3);
+    }
 }
