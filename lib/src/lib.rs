@@ -92,7 +92,7 @@ fn find_clusters(pixels: &Pixels, pixel_chromas: &[f32], means: &Pixels, k: usiz
     let mut clusters: Vec<Pixels> = (0..k).map(|_| Vec::with_capacity(cap)).collect();
 
     for (color, &xc1) in pixels.iter().zip(pixel_chromas.iter()) {
-        clusters[color.nearest_sq_with_chromas(xc1, means, &mean_chromas).0].push(color.clone());
+        clusters[color.nearest_with_chromas(xc1, means, &mean_chromas).0].push(color.clone());
     }
 
     clusters
@@ -124,7 +124,7 @@ fn find_clusters(pixels: &Pixels, pixel_chromas: &[f32], means: &Pixels, k: usiz
                 for pixel_idx in start..end {
                     let color = &pixels[pixel_idx];
                     let idx = color
-                        .nearest_sq_with_chromas(pixel_chromas[pixel_idx], means, mean_chromas_ref)
+                        .nearest_with_chromas(pixel_chromas[pixel_idx], means, mean_chromas_ref)
                         .0;
                     local[idx].push(color.clone());
                 }
@@ -190,7 +190,7 @@ pub fn pigments_pixels(pixels: &Pixels, k: u8, weight: WeightFn, max_iter: Optio
 
                 let len = pixels.len() as f32;
                 for (color, &xc1) in pixels.iter().zip(pixel_chromas.iter()) {
-                    let near = color.nearest_sq_with_chromas(xc1, &means, &mean_chromas).0;
+                    let near = color.nearest_with_chromas(xc1, &means, &mean_chromas).0;
                     palette[near].1 += 1.0 / len;
                 }
 
@@ -371,9 +371,9 @@ mod tests {
         let palette_chromas: Vec<f32> = palette.iter().map(LAB::chroma).collect();
         for c in &colors {
             let (idx, d) = c.nearest(&palette);
-            let (idx2, d2) = c.nearest_sq_with_chromas(c.chroma(), &palette, &palette_chromas);
+            let (idx2, d2) = c.nearest_with_chromas(c.chroma(), &palette, &palette_chromas);
             assert_eq!(idx, idx2);
-            assert_eq!(d.to_bits(), (d2 as f32).sqrt().to_bits());
+            assert_eq!(d.to_bits(), d2.to_bits());
             assert_eq!(d.to_bits(), c.distance(&palette[idx]).to_bits());
             let brute = palette
                 .iter()
@@ -419,6 +419,89 @@ mod tests {
         assert_eq!(q_tiny.nearest(&vec![t_far, t_close]).0, 1);
     }
 
+    /// Upstream `nearest` semantics: the first index whose public `distance` is smallest.
+    fn brute_nearest(q: &LAB, palette: &[LAB]) -> (usize, f32) {
+        palette
+            .iter()
+            .map(|c| q.distance(c))
+            .enumerate()
+            .min_by(|(_, a), (_, b)| a.partial_cmp(b).expect("NaN encountered"))
+            .unwrap()
+    }
+
+    fn assert_nearest_matches_brute(q: &LAB, palette: &Vec<LAB>) {
+        let (want_idx, want_d) = brute_nearest(q, palette);
+        let (idx, d) = q.nearest(palette);
+        assert_eq!(idx, want_idx, "nearest index for {}", q);
+        assert_eq!(d.to_bits(), want_d.to_bits(), "nearest distance for {}", q);
+        let chromas: Vec<f32> = palette.iter().map(LAB::chroma).collect();
+        let (idx2, d2) = q.nearest_with_chromas(q.chroma(), palette, &chromas);
+        assert_eq!(idx2, want_idx, "clustering nearest index for {}", q);
+        assert_eq!(d2.to_bits(), want_d.to_bits(), "clustering nearest distance for {}", q);
+    }
+
+    #[test]
+    fn lab_nearest_uses_per_candidate_precision_with_extreme_entry() {
+        // One extreme entry must not switch the other candidates to a different precision
+        let q = LAB { l: 0.0, a: -67.10331, b: 36.806255 };
+        let palette = vec![
+            LAB { l: 11.226018, a: -54.88852, b: -86.17122 },
+            LAB { l: 57.679855, a: -67.10331, b: 36.806255 },
+            LAB { l: 1e20, a: 0.0, b: 0.0 },
+        ];
+        assert!(q.distance(&palette[1]) < q.distance(&palette[0]));
+        assert_nearest_matches_brute(&q, &palette);
+        assert_eq!(q.nearest(&palette).0, 1);
+    }
+
+    #[test]
+    fn lab_nearest_keeps_first_of_rounded_distance_ties() {
+        // Distinct colors whose squared distances differ but whose f32 distances round equal
+        let q = LAB { l: 0.0, a: 0.0, b: 0.0 };
+        let palette = vec![
+            LAB { l: 1.0, a: 0.0004, b: 0.0 },
+            LAB { l: 1.0, a: 0.0, b: 0.0 },
+        ];
+        assert_eq!(q.distance(&palette[0]).to_bits(), q.distance(&palette[1]).to_bits());
+        assert_nearest_matches_brute(&q, &palette);
+        assert_eq!(q.nearest(&palette).0, 0);
+
+        // Same tie in a palette long enough to take the large-palette loop
+        let mut long = palette.clone();
+        long.extend((0..30).map(|i| LAB { l: 50.0 + i as f32, a: 20.0, b: -20.0 }));
+        assert_nearest_matches_brute(&q, &long);
+        assert_eq!(q.nearest(&long).0, 0);
+    }
+
+    #[test]
+    fn lab_nearest_matches_brute_force_on_mixed_scales() {
+        let mut s = 0x2545_f491_4f6c_dd1du64;
+        let mut next = || {
+            s ^= s >> 12;
+            s ^= s << 25;
+            s ^= s >> 27;
+            s.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        };
+        let mut pick = |next: &mut dyn FnMut() -> u64| -> f32 {
+            let v = next();
+            let unit = (v >> 40) as f32 / (1u64 << 24) as f32 * 2.0 - 1.0;
+            match v & 7 {
+                0 => unit * 1e20,
+                1 => unit * 1e-20,
+                2 => (unit * 4.0).round() * 0.25,
+                _ => unit * 100.0,
+            }
+        };
+        for _ in 0..20_000 {
+            let q = LAB { l: pick(&mut next), a: pick(&mut next), b: pick(&mut next) };
+            let n = 2 + (next() % 40) as usize;
+            let palette: Vec<LAB> = (0..n)
+                .map(|_| LAB { l: pick(&mut next), a: pick(&mut next), b: pick(&mut next) })
+                .collect();
+            assert_nearest_matches_brute(&q, &palette);
+        }
+    }
+
     #[test]
     fn lab_nearest_single_color_with_nan_returns_without_panic() {
         let query = LAB { l: f32::NAN, a: 0.0, b: 0.0 };
@@ -428,7 +511,7 @@ mod tests {
         assert!(d.is_nan());
 
         let chromas = vec![palette[0].chroma()];
-        let (idx2, d2) = query.nearest_sq_with_chromas(query.chroma(), &palette, &chromas);
+        let (idx2, d2) = query.nearest_with_chromas(query.chroma(), &palette, &chromas);
         assert_eq!(idx2, 0);
         assert!(d2.is_nan());
     }

@@ -217,27 +217,22 @@ impl LAB {
         xdl * xdl + dc_scaled * dc_scaled + dh_sq_scaled
     }
 
-    /// Exact `f64` nearest-color search used when `f32` intermediates hit overflow,
-    /// underflow, subnormals, or NaN.
+    /// Delta E(1994) computed in `f64`, for pairs whose `f32` squared intermediates
+    /// overflow, underflow, become subnormal, or turn NaN.
     #[cold]
     #[inline(never)]
-    fn nearest_f64(&self, colors: &[LAB]) -> (usize, f64) {
+    fn distance_f64(&self, color: &LAB) -> f32 {
         let xc1 = self.chroma_f64();
         let xsc = 1.0 + 0.045 * xc1;
         let xsh = 1.0 + 0.015 * xc1;
-        let xsh_sq = xsh * xsh;
+        self.distance_sq_f64(xc1, xsc, xsh * xsh, color, color.chroma_f64())
+            .sqrt() as f32
+    }
 
-        let mut best_idx = 0usize;
-        let mut best_d2 =
-            self.distance_sq_f64(xc1, xsc, xsh_sq, &colors[0], colors[0].chroma_f64());
-        for (idx, c) in colors.iter().enumerate().skip(1) {
-            let d2 = self.distance_sq_f64(xc1, xsc, xsh_sq, c, c.chroma_f64());
-            if d2.partial_cmp(&best_d2).expect("NaN encountered") == std::cmp::Ordering::Less {
-                best_d2 = d2;
-                best_idx = idx;
-            }
-        }
-        (best_idx, best_d2)
+    /// True when the `f32` squared distance `d2` is accurate enough to use directly.
+    #[inline(always)]
+    fn is_fast_sq(&self, d2: f32, color: &LAB) -> bool {
+        d2.is_normal() || (d2 == 0.0 && *self == *color)
     }
 
     /// Returns squared Delta E(1994) as `f64`, using the `f32` fast path for normal
@@ -252,7 +247,7 @@ impl LAB {
         xc2: f32,
     ) -> f64 {
         let d2 = self.distance_sq_f32(xc1, xsc, xsh_sq, color, xc2);
-        if d2.is_normal() || (d2 == 0.0 && *self == *color) {
+        if self.is_fast_sq(d2, color) {
             d2 as f64
         } else {
             let xc1_64 = self.chroma_f64();
@@ -262,67 +257,119 @@ impl LAB {
         }
     }
 
-    /// Finds the index and squared Delta E(1994) to the nearest color using
-    /// precomputed `f32` chromas for both `self` and `colors`.
-    #[inline]
-    pub(crate) fn nearest_sq_with_chromas(
-        &self,
-        xc1: f32,
-        colors: &[LAB],
-        chromas: &[f32],
-    ) -> (usize, f64) {
-        assert!(!colors.is_empty() && colors.len() == chromas.len());
+    /// Nearest-color search shared by `nearest` and clustering.
+    ///
+    /// Each candidate's distance is the value `distance` returns for that pair, and
+    /// the first index with the smallest distance wins, as with `Iterator::min_by`.
+    /// Any candidate that needs the `f64` path sends the whole search to
+    /// `nearest_mixed`.
+    ///
+    /// The loop keeps the first index with the smallest squared distance. Two squared
+    /// distances can differ and still round to the same distance, so an earlier index
+    /// may tie with the winner after rounding. Such an index has a squared distance
+    /// within a factor `1 + 2 * EPSILON` of the winner's, and so does `runner_d2`, the
+    /// smallest squared distance before the winner. A check with margin `4 * EPSILON`
+    /// therefore catches every tie, and `first_rounded_tie` settles it exactly.
+    #[inline(always)]
+    fn nearest_by<F: Fn(usize) -> f32>(&self, xc1: f32, colors: &[LAB], chroma_of: F) -> (usize, f32) {
+        assert!(!colors.is_empty());
         let xsc = 1.0 + 0.045 * xc1;
         let xsh = 1.0 + 0.015 * xc1;
         let xsh_sq = xsh * xsh;
 
         let mut best_idx = 0usize;
-        let mut best_d2 = self.distance_sq_f32(xc1, xsc, xsh_sq, &colors[0], chromas[0]);
-        if !best_d2.is_normal() && !(best_d2 == 0.0 && *self == colors[0]) {
-            return self.nearest_f64(colors);
-        }
-        for idx in 1..colors.len() {
-            let c = &colors[idx];
-            let d2 = self.distance_sq_f32(xc1, xsc, xsh_sq, c, chromas[idx]);
-            if !d2.is_normal() && !(d2 == 0.0 && *self == *c) {
-                return self.nearest_f64(colors);
+        let mut best_d2 = f32::INFINITY;
+        let mut runner_d2 = f32::INFINITY;
+        for (idx, c) in colors.iter().enumerate() {
+            let d2 = self.distance_sq_f32(xc1, xsc, xsh_sq, c, chroma_of(idx));
+            if !self.is_fast_sq(d2, c) {
+                return self.nearest_mixed(xc1, colors, chroma_of);
             }
             if d2 < best_d2 {
+                runner_d2 = best_d2;
                 best_d2 = d2;
                 best_idx = idx;
             }
         }
-        (best_idx, best_d2 as f64)
+
+        let best_d = best_d2.sqrt();
+        if runner_d2 <= best_d2 * (1.0 + 4.0 * f32::EPSILON) {
+            best_idx = self.first_rounded_tie(xc1, &colors[..best_idx], chroma_of, best_d, best_idx);
+        }
+        (best_idx, best_d)
+    }
+
+    /// Returns the first index in `colors` whose `f32` distance equals `best_d`, or
+    /// `best_idx` if none does. Every entry here already passed the `f32` fast path.
+    #[cold]
+    #[inline(never)]
+    fn first_rounded_tie<F: Fn(usize) -> f32>(
+        &self,
+        xc1: f32,
+        colors: &[LAB],
+        chroma_of: F,
+        best_d: f32,
+        best_idx: usize,
+    ) -> usize {
+        let xsc = 1.0 + 0.045 * xc1;
+        let xsh = 1.0 + 0.015 * xc1;
+        let xsh_sq = xsh * xsh;
+        colors
+            .iter()
+            .enumerate()
+            .position(|(idx, c)| {
+                self.distance_sq_f32(xc1, xsc, xsh_sq, c, chroma_of(idx)).sqrt() == best_d
+            })
+            .unwrap_or(best_idx)
+    }
+
+    /// Slow path of `nearest_by`: picks `f32` or `f64` precision per candidate,
+    /// exactly as `distance` does.
+    #[cold]
+    #[inline(never)]
+    fn nearest_mixed<F: Fn(usize) -> f32>(&self, xc1: f32, colors: &[LAB], chroma_of: F) -> (usize, f32) {
+        let xsc = 1.0 + 0.045 * xc1;
+        let xsh = 1.0 + 0.015 * xc1;
+        let xsh_sq = xsh * xsh;
+        let pair_distance = |idx: usize, c: &LAB| {
+            let d2 = self.distance_sq_f32(xc1, xsc, xsh_sq, c, chroma_of(idx));
+            if self.is_fast_sq(d2, c) {
+                d2.sqrt()
+            } else {
+                self.distance_f64(c)
+            }
+        };
+
+        let mut best_idx = 0usize;
+        let mut best_d = pair_distance(0, &colors[0]);
+        for (idx, c) in colors.iter().enumerate().skip(1) {
+            let d = pair_distance(idx, c);
+            if d.partial_cmp(&best_d).expect("NaN encountered") == std::cmp::Ordering::Less {
+                best_idx = idx;
+                best_d = d;
+            }
+        }
+        (best_idx, best_d)
+    }
+
+    /// Finds the index and Delta E(1994) to the nearest color using precomputed
+    /// `f32` chromas for both `self` and `colors`. Matches `nearest` exactly.
+    #[inline]
+    pub(crate) fn nearest_with_chromas(
+        &self,
+        xc1: f32,
+        colors: &[LAB],
+        chromas: &[f32],
+    ) -> (usize, f32) {
+        assert!(colors.len() == chromas.len());
+        self.nearest_by(xc1, colors, |idx| chromas[idx])
     }
 
     /**
      * Finds the index and distance from nearest color from a group of colors
      */
     pub fn nearest(&self, colors: &Vec<LAB>) -> (usize, f32) {
-        assert!(!colors.is_empty());
-        let xc1 = self.chroma();
-        let xsc = 1.0 + 0.045 * xc1;
-        let xsh = 1.0 + 0.015 * xc1;
-        let xsh_sq = xsh * xsh;
-
-        let mut best_idx = 0usize;
-        let mut best_d2 = self.distance_sq_f32(xc1, xsc, xsh_sq, &colors[0], colors[0].chroma());
-        if !best_d2.is_normal() && !(best_d2 == 0.0 && *self == colors[0]) {
-            let (idx, d2) = self.nearest_f64(colors);
-            return (idx, d2.sqrt() as f32);
-        }
-        for (idx, c) in colors.iter().enumerate().skip(1) {
-            let d2 = self.distance_sq_f32(xc1, xsc, xsh_sq, c, c.chroma());
-            if !d2.is_normal() && !(d2 == 0.0 && *self == *c) {
-                let (idx, d2) = self.nearest_f64(colors);
-                return (idx, d2.sqrt() as f32);
-            }
-            if d2 < best_d2 {
-                best_d2 = d2;
-                best_idx = idx;
-            }
-        }
-        (best_idx, best_d2.sqrt())
+        self.nearest_by(self.chroma(), colors, |idx| colors[idx].chroma())
     }
 
     /**
@@ -333,14 +380,10 @@ impl LAB {
         let xsc = 1.0 + 0.045 * xc1;
         let xsh = 1.0 + 0.015 * xc1;
         let d2 = self.distance_sq_f32(xc1, xsc, xsh * xsh, color, color.chroma());
-        if d2.is_normal() || (d2 == 0.0 && *self == *color) {
+        if self.is_fast_sq(d2, color) {
             d2.sqrt()
         } else {
-            let xc1_64 = self.chroma_f64();
-            let xsc_64 = 1.0 + 0.045 * xc1_64;
-            let xsh_64 = 1.0 + 0.015 * xc1_64;
-            self.distance_sq_f64(xc1_64, xsc_64, xsh_64 * xsh_64, color, color.chroma_f64())
-                .sqrt() as f32
+            self.distance_f64(color)
         }
     }
 
